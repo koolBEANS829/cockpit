@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en" style="background:#0d0d0d">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, interactive-widget=resizes-content">
+<meta name="theme-color" content="#0d0d0d">
+<title>Cockpit Shell</title>
+<style>
+:root {
+  color-scheme: dark;
+  --page: #0d0d0d;
+  --surface: #1a1a19;
+  --surface-2: #262624;
+  --ink: #ffffff;
+  --ink-2: #c3c2b7;
+  --muted: #898781;
+  --axis: #383835;
+  --accent: #3987e5;
+  --good: #0ca30c;
+  --crit: #d03b3b;
+  --mono: ui-monospace, "JetBrains Mono", "Cascadia Mono", "Fira Code", "Roboto Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; height: 100%; background: var(--page); color: var(--ink); font: 13px var(--sans); overflow: hidden; overscroll-behavior: none; }
+#app { display: flex; flex-direction: column; height: 100dvh; }
+
+/* top bar */
+.top { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--axis); flex: none; }
+.top a { color: var(--ink-2); text-decoration: none; font-size: 12px; padding: 4px 2px; }
+.top .title { font: 600 11px var(--sans); letter-spacing: .14em; text-transform: uppercase; }
+.top .st { color: var(--muted); font: 11px var(--mono); display: inline-flex; align-items: center; gap: 5px; margin-right: auto; }
+.top .st i { width: 7px; height: 7px; border-radius: 50%; background: var(--crit); }
+.top .st.on i { background: var(--good); }
+.top button { background: var(--surface); color: var(--ink-2); border: 1px solid var(--axis); border-radius: 6px; font: 12px var(--mono); min-width: 34px; height: 30px; padding: 0 8px; }
+
+#term { flex: 1; min-height: 0; padding: 4px 4px 0; background: #111110; }
+.xterm .xterm-viewport { background: transparent !important; }
+
+/* Termux-style extra keys */
+.keys { flex: none; display: grid; grid-template-columns: repeat(9, 1fr); gap: 4px; padding: 5px 5px calc(5px + env(safe-area-inset-bottom)); background: var(--surface); border-top: 1px solid var(--axis); user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+.keys button { height: 40px; background: var(--surface-2); color: var(--ink); border: none; border-radius: 6px; font: 500 13px var(--mono); padding: 0; }
+.keys button:active { background: var(--axis); }
+.keys button.mod.on { background: var(--accent); color: #fff; }
+.keys button.mod.lock { background: var(--accent); color: #fff; box-shadow: inset 0 -3px 0 #fff; }
+.keys button.small { font-size: 11px; }
+
+/* login */
+#login { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: var(--page); padding: 16px; }
+#login form { width: 100%; max-width: 320px; background: var(--surface); border: 1px solid var(--axis); border-radius: 10px; padding: 20px; }
+#login h1 { margin: 0 0 4px; font: 600 12px var(--sans); letter-spacing: .14em; text-transform: uppercase; }
+#login p { margin: 0 0 14px; color: var(--muted); font-size: 12px; }
+#login input { width: 100%; height: 42px; background: var(--page); color: var(--ink); border: 1px solid var(--axis); border-radius: 6px; padding: 0 12px; font: 15px var(--mono); outline: none; }
+#login input:focus { border-color: var(--accent); }
+#login button { width: 100%; height: 42px; margin-top: 10px; background: var(--accent); color: #fff; border: none; border-radius: 6px; font: 600 14px var(--sans); }
+#login .err { color: var(--crit); min-height: 18px; margin-top: 8px; font-size: 12px; }
+#blocked { display: none; padding: 24px 16px; color: var(--ink-2); line-height: 1.5; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="top">
+    <a href="/">‹ Cockpit</a>
+    <span class="title">Shell</span>
+    <span class="st" id="st"><i></i><span>connecting</span></span>
+    <button id="fdown" aria-label="Smaller text">A−</button>
+    <button id="fup" aria-label="Larger text">A+</button>
+    <button id="kbd" aria-label="Show keyboard">⌨</button>
+  </div>
+  <div id="term"></div>
+  <div class="keys" id="keys">
+    <button data-k="esc" class="small">ESC</button>
+    <button data-t="/">/</button>
+    <button data-t="-">-</button>
+    <button data-t="|">|</button>
+    <button data-t="~">~</button>
+    <button data-k="home" class="small">HOME</button>
+    <button data-k="up">↑</button>
+    <button data-k="end" class="small">END</button>
+    <button data-k="pgup" class="small">PGUP</button>
+
+    <button data-k="tab" class="small">TAB</button>
+    <button data-m="ctrl" class="mod small">CTRL</button>
+    <button data-m="alt" class="mod small">ALT</button>
+    <button data-t=":">:</button>
+    <button data-t="`">`</button>
+    <button data-k="left">←</button>
+    <button data-k="down">↓</button>
+    <button data-k="right">→</button>
+    <button data-k="pgdn" class="small">PGDN</button>
+  </div>
+  <div id="blocked">The shell only works from your home Wi-Fi, Tailscale, or the PC itself.</div>
+</div>
+
+<div id="login">
+  <form id="lform" autocomplete="on">
+    <h1>Cockpit Shell</h1>
+    <p>Password for the shell on this PC.</p>
+    <input type="text" name="username" value="cockpit" autocomplete="username" hidden>
+    <input type="password" id="pw" name="password" autocomplete="current-password" placeholder="password" required>
+    <button type="submit">Unlock</button>
+    <div class="err" id="err"></div>
+  </form>
+</div>
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/css/xterm.css">
+<script>
+// Show any failure on screen instead of a blank page.
+window.addEventListener('error', e => fail(e.message || 'a script failed to load'), true);
+function fail(msg) {
+  const b = document.getElementById('blocked');
+  document.getElementById('term').style.display = document.getElementById('keys').style.display = 'none';
+  b.style.display = 'block';
+  b.textContent = 'Error: ' + msg;
+}
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/xterm@5.5.0/lib/xterm.js" defer></script>
+<script src="https://cdn.jsdelivr.net/npm/@xterm/addon-fit@0.10.0/lib/addon-fit.js" defer></script>
+<script>
+const $ = id => document.getElementById(id);
+const SID = 'shell';
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+                set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
+
+async function start() {
+  const r = await fetch('/auth');
+  if (r.status === 401) return showLogin();
+  if (r.status === 403) {
+    $('term').style.display = $('keys').style.display = 'none';
+    $('blocked').style.display = 'block';
+    setStatus(false, 'blocked'); return;
+  }
+  openTerm();
+}
+
+function showLogin() {
+  $('login').style.display = 'flex';
+  $('pw').focus();
+  $('lform').onsubmit = async e => {
+    e.preventDefault();
+    $('err').textContent = 'checking…';
+    const r = await fetch('/login', { method: 'POST', body: JSON.stringify({ password: $('pw').value }) });
+    if (r.ok) { $('login').style.display = 'none'; openTerm(); }
+    else { $('err').textContent = r.status === 401 ? 'Wrong password.' : await r.text(); $('pw').select(); }
+  };
+}
+
+function setStatus(on, text) { $('st').className = 'st' + (on ? ' on' : ''); $('st').lastChild.textContent = text; }
+
+function openTerm() {
+  if (!window.Terminal) { setStatus(false, 'xterm.js failed to load'); return; }
+  let fontSize = +(store.get('shell-font') || (innerWidth < 600 ? 12 : 14));
+  const t = new Terminal({
+    fontFamily: getComputedStyle(document.documentElement).getPropertyValue('--mono'),
+    fontSize, cursorBlink: true, scrollback: 5000,
+    theme: { background: '#111110', foreground: '#c3c2b7', cursor: '#3987e5', selectionBackground: '#3987e555',
+             blue: '#3987e5', brightBlue: '#5598e7', green: '#0ca30c', red: '#e66767', yellow: '#c98500', magenta: '#d55181', cyan: '#199e70' },
+  });
+  const fit = new FitAddon.FitAddon(); t.loadAddon(fit); t.open($('term'));
+  for (const [k, v] of [['autocapitalize', 'off'], ['autocorrect', 'off'], ['autocomplete', 'off'], ['spellcheck', 'false']])
+    t.textarea.setAttribute(k, v);
+
+  // ---- I/O
+  let q = Promise.resolve();  // keep keystrokes ordered
+  const post = (path, body) => { q = q.then(() => fetch(`${path}?s=${SID}`, { method: 'POST', body })
+    .then(r => { if (r.status === 401) location.reload(); }).catch(() => {})); };
+  const send = d => post('/term/in', d);
+  const resize = () => { fit.fit(); post('/term/resize', JSON.stringify({ cols: t.cols, rows: t.rows })); };
+  const dec = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+  let es;
+  const connect = () => {
+    es = new EventSource(`/term?s=${SID}`);
+    es.addEventListener('out', e => t.write(dec(e.data)));
+    es.onopen = () => { setStatus(true, 'connected'); resize(); };
+    es.onerror = () => setStatus(false, 'reconnecting');
+  };
+  connect();
+
+  // ---- modifiers: tap = next key only, double-tap = lock, tap again = off
+  const mods = { ctrl: 0, alt: 0 };  // 0 off, 1 one-shot, 2 locked
+  const modBtn = m => document.querySelector(`[data-m="${m}"]`);
+  const paintMods = () => { for (const m in mods) { modBtn(m).classList.toggle('on', mods[m] === 1); modBtn(m).classList.toggle('lock', mods[m] === 2); } };
+  let lastTap = {};
+  function tapMod(m) {
+    const now = Date.now();
+    if (mods[m] === 1 && now - (lastTap[m] || 0) < 350) mods[m] = 2;
+    else mods[m] = mods[m] ? 0 : 1;
+    lastTap[m] = now; paintMods();
+  }
+  const releaseMods = () => { for (const m in mods) if (mods[m] === 1) mods[m] = 0; paintMods(); };
+
+  const CTRL_SPECIAL = { '[': '\x1b', ' ': '\x00', '@': '\x00', '\\': '\x1c', ']': '\x1d', '^': '\x1e', '_': '\x1f', '?': '\x7f' };
+  function applyMods(d) {
+    if (mods.ctrl && d.length === 1) {
+      const c = d.toLowerCase();
+      if (c >= 'a' && c <= 'z') d = String.fromCharCode(c.charCodeAt(0) - 96);
+      else if (CTRL_SPECIAL[d]) d = CTRL_SPECIAL[d];
+    }
+    if (mods.alt) d = '\x1b' + d;
+    releaseMods();
+    return d;
+  }
+  t.onData(d => send(mods.ctrl || mods.alt ? applyMods(d) : d));
+
+  // ---- special keys (respect application-cursor mode for vim/less)
+  function keySeq(k) {
+    const m = 1 + (mods.alt ? 2 : 0) + (mods.ctrl ? 4 : 0);
+    const app = t.modes?.applicationCursorKeysMode;
+    const csi = (fin) => m > 1 ? `\x1b[1;${m}${fin}` : (app ? `\x1bO${fin}` : `\x1b[${fin}`);
+    const tilde = (n) => m > 1 ? `\x1b[${n};${m}~` : `\x1b[${n}~`;
+    switch (k) {
+      case 'esc': return '\x1b';
+      case 'tab': return mods.ctrl ? '\t' : (mods.alt ? '\x1b\t' : '\t');
+      case 'up': return csi('A'); case 'down': return csi('B');
+      case 'right': return csi('C'); case 'left': return csi('D');
+      case 'home': return csi('H'); case 'end': return csi('F');
+      case 'pgup': return tilde(5); case 'pgdn': return tilde(6);
+    }
+  }
+
+  // Gboard holds the word being typed in an IME composition and only sends it on
+  // space/commit. Commit it before any key-bar key, so e.g. TAB completes that word.
+  let composing = false;
+  t.textarea.addEventListener('compositionstart', () => composing = true);
+  t.textarea.addEventListener('compositionend', () => composing = false);
+  const commitIME = then => {
+    if (!composing) return then();
+    t.textarea.blur(); t.textarea.focus();  // blur commits the composition
+    setTimeout(then, 50);                    // xterm sends the committed text on a 0 ms timer
+  };
+
+  // Keep the soft keyboard open: act on pointerdown and never take focus.
+  const keys = $('keys');
+  let repeat;
+  keys.addEventListener('pointerdown', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    e.preventDefault();
+    if (b.dataset.m) return tapMod(b.dataset.m);
+    const fire = () => {
+      if (b.dataset.k) { send(keySeq(b.dataset.k)); releaseMods(); }
+      else send(applyMods(b.dataset.t));
+    };
+    commitIME(fire);
+    if (b.dataset.k && b.dataset.k !== 'esc' && b.dataset.k !== 'tab') {
+      // hold an arrow / page key to repeat
+      repeat = setTimeout(function rep() { fire(); repeat = setTimeout(rep, 60); }, 400);
+    }
+  });
+  const stopRepeat = () => clearTimeout(repeat);
+  for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) keys.addEventListener(ev, stopRepeat);
+  keys.addEventListener('contextmenu', e => e.preventDefault());
+
+  // ---- top bar
+  const setFont = n => { fontSize = Math.max(8, Math.min(24, n)); t.options.fontSize = fontSize; store.set('shell-font', fontSize); resize(); };
+  for (const [id, d] of [['fdown', -1], ['fup', 1]])
+    $(id).addEventListener('pointerdown', e => { e.preventDefault(); setFont(fontSize + d); });
+  $('kbd').addEventListener('click', () => t.focus());
+
+  // ---- fit to the visible area (above the on-screen keyboard)
+  const vv = window.visualViewport;
+  const fitApp = () => { if (vv) $('app').style.height = vv.height + 'px'; resize(); window.scrollTo(0, 0); };
+  vv ? vv.addEventListener('resize', fitApp) : addEventListener('resize', fitApp);
+  new ResizeObserver(() => resize()).observe($('term'));
+  fitApp();
+  t.focus();
+}
+
+// deferred CDN scripts have run by DOMContentLoaded
+document.addEventListener('DOMContentLoaded', () => start().catch(e => fail(e.message)));
+</script>
+</body>
+</html>
