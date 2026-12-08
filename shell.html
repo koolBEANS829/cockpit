@@ -125,10 +125,11 @@ const store = { get(k) { try { return localStorage.getItem(k); } catch { return 
 async function start() {
   const r = await fetch('/auth');
   if (r.status === 401) return showLogin();
-  if (r.status === 403) {
+  if (r.status === 403 || r.status === 501) {
     $('term').style.display = $('keys').style.display = 'none';
     $('blocked').style.display = 'block';
-    setStatus(false, 'blocked'); return;
+    if (r.status === 501) $('blocked').textContent = 'No shell here: ' + await r.text() + '.';
+    setStatus(false, r.status === 501 ? 'unavailable' : 'blocked'); return;
   }
   openTerm();
 }

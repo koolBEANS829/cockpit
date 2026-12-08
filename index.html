@@ -112,6 +112,7 @@ tr:hover .kill { opacity: 1; }
 .st-good { color: var(--good); } .st-warn { color: var(--warn); } .st-crit { color: var(--crit); }
 
 .remote .killcol { display: none; }
+.novram .vram { display: none; }
 @media (max-width: 1300px) {
   .tile { grid-column: span 4; }
   .c3, .c4, .c5 { grid-column: span 6; }
@@ -170,7 +171,7 @@ tr:hover .kill { opacity: 1; }
   </div>
 
   <!-- GPU / Net / Disk -->
-  <div class="card c4">
+  <div class="card c4" id="gpu-card">
     <h2>GPU <span id="gpu-name"></span></h2>
     <canvas class="chart" id="ch-gpu"></canvas>
     <div style="margin-top:8px">
@@ -178,13 +179,13 @@ tr:hover .kill { opacity: 1; }
       <div class="meter"><span class="lbl">Power</span><div class="bar"><i id="b-pow"></i></div><span class="val" id="v-pow"></span></div>
     </div>
   </div>
-  <div class="card c4">
+  <div class="card c4" id="net-card">
     <h2>Network <span id="net-h"></span></h2>
     <div class="legend"><span><b style="background:var(--s1)"></b>down</span><span><b style="background:var(--s2)"></b>up</span></div>
     <canvas class="chart" id="ch-net"></canvas>
     <dl class="kv" style="margin-top:8px" id="net-kv"></dl>
   </div>
-  <div class="card c4">
+  <div class="card c4" id="disk-card">
     <h2>Disk I/O <span id="disk-h"></span></h2>
     <div class="legend"><span><b style="background:var(--s3)"></b>read</span><span><b style="background:var(--s7)"></b>write</span></div>
     <canvas class="chart" id="ch-disk"></canvas>
@@ -350,6 +351,20 @@ const drawAll = () => charts.forEach(c => c.draw());
 addEventListener('resize', drawAll);
 
 // ---------------------------------------------------------------- render
+// Fit the page to this machine once, from the first sample.
+let laidOut = false;
+function layout(s) {
+  if (laidOut) return;
+  laidOut = true;
+  if (!s.gpu_kind) {   // no readable GPU: drop its card, widen network + disk
+    $('gpu-card').remove();
+    $('net-card').classList.replace('c4', 'c6');
+    $('disk-card').classList.replace('c4', 'c6');
+  }
+  if (s.gpu_kind !== 'nvidia') document.body.classList.add('novram');  // per-process VRAM: NVIDIA only
+  if (!s.term) dropTerm();
+}
+
 function meter(bar, val, p, text, color) {
   $(bar).style.width = Math.min(100, p) + '%';
   $(bar).style.background = color || level(p);
@@ -361,30 +376,42 @@ function render(s) {
   $('uptime').textContent = 'up ' + fmtDur(s.uptime);
   $('load').textContent = 'load ' + s.load.map(v => v.toFixed(2)).join(' ');
 
+  layout(s);
+
   // tiles
+  const ghz = s.freq ? `${(s.freq / 1000).toFixed(2)} GHz · ` : '';
   $('t-cpu').innerHTML = s.cpu.toFixed(0) + '<small>%</small>';
-  $('t-cpu-s').textContent = `${(s.freq / 1000).toFixed(2)} GHz · ${s.cores.length} threads`;
+  $('t-cpu-s').textContent = `${ghz}${s.cores.length} threads`;
   $('t-mem').innerHTML = splitUnit(fmtB(s.mem.used));
   $('t-mem-s').textContent = `of ${fmtB(s.mem.total)} · ${s.mem.pct.toFixed(0)}%`;
   const g = s.gpu;
-  if (g.util != null) {
+  if (!s.gpu_kind) {
+    $('t-gpu-s').textContent = 'no GPU found';
+  } else if (g.util != null) {
+    const watts = g.power != null ? `${g.power.toFixed(0)} W` : '';
     $('t-gpu').innerHTML = g.util.toFixed(0) + '<small>%</small>';
-    $('t-gpu-s').textContent = `${fmtB(g.mem_used * 1048576, 1)} VRAM · ${g.power.toFixed(0)} W`;
-    $('gpu-name').textContent = g.name.replace('NVIDIA GeForce ', '');
-    meter('b-vram', 'v-vram', g.mem_used / g.mem_total * 100, `${(g.mem_used / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(0)} GB`);
-    meter('b-pow', 'v-pow', g.power / g.power_limit * 100, `${g.power.toFixed(0)} / ${g.power_limit.toFixed(0)} W`);
+    $('t-gpu-s').textContent = [g.mem_used != null ? `${fmtB(g.mem_used * 1048576, 1)} VRAM` : '', watts].filter(Boolean).join(' · ');
+    $('gpu-name').textContent = (g.name || '').replace('NVIDIA GeForce ', '');
+    if (g.mem_used != null && g.mem_total)
+      meter('b-vram', 'v-vram', g.mem_used / g.mem_total * 100, `${(g.mem_used / 1024).toFixed(1)} / ${(g.mem_total / 1024).toFixed(g.mem_total < 2048 ? 1 : 0)} GB`);
+    if (g.power != null && g.power_limit)
+      meter('b-pow', 'v-pow', g.power / g.power_limit * 100, `${watts} / ${g.power_limit.toFixed(0)} W`);
+    else
+      meter('b-pow', 'v-pow', 0, watts || 'n/a');
   }
   $('t-rx').innerHTML = splitUnit(fmtRate(s.net.rx));
   $('t-rx-s').textContent = 'session ' + fmtB(s.net.sess_rx);
   $('t-tx').innerHTML = splitUnit(fmtRate(s.net.tx));
   $('t-tx-s').textContent = 'session ' + fmtB(s.net.sess_tx);
   const ct = s.cpu_temp, gt = g.temp;
-  $('t-temp').innerHTML = `<span class="${tempLevel(ct)}">${ct?.toFixed(0) ?? '–'}°</span><small>cpu</small> <span class="${tempLevel(gt)}">${gt?.toFixed(0) ?? '–'}°</span><small>gpu</small>`;
-  $('t-temp-s').textContent = (ct >= 85 || gt >= 85) ? '▲ critical' : (ct >= 70 || gt >= 70) ? '▲ running warm' : '● nominal';
+  $('t-temp').innerHTML = `<span class="${tempLevel(ct)}">${ct?.toFixed(0) ?? '–'}°</span><small>cpu</small>`
+    + (s.gpu_kind ? ` <span class="${tempLevel(gt)}">${gt?.toFixed(0) ?? '–'}°</span><small>gpu</small>` : '');
+  $('t-temp-s').textContent = (ct >= 85 || gt >= 85) ? '▲ critical' : (ct >= 70 || gt >= 70) ? '▲ running warm'
+    : (ct == null && gt == null) ? 'no sensors readable' : '● nominal';
   $('t-temp-s').className = 'sub ' + ((ct >= 85 || gt >= 85) ? 'st-crit' : (ct >= 70 || gt >= 70) ? 'st-warn' : '');
 
   // cpu
-  $('cpu-h').textContent = `${s.cpu.toFixed(1)}% · ${(s.freq / 1000).toFixed(2)} / ${(s.freq_max / 1000).toFixed(1)} GHz`;
+  $('cpu-h').textContent = `${s.cpu.toFixed(1)}%` + (s.freq ? ` · ${(s.freq / 1000).toFixed(2)}` + (s.freq_max ? ` / ${(s.freq_max / 1000).toFixed(1)}` : '') + ' GHz' : '');
   const cores = $('cores');
   if (cores.children.length !== s.cores.length)
     cores.innerHTML = s.cores.map((_, i) => `<div title="core ${i}"><i></i><span>${i}</span></div>`).join('');
@@ -424,7 +451,7 @@ function renderProcs() {
   document.querySelectorAll('th[data-k]').forEach(th => th.classList.toggle('sorted', th.dataset.k === sortK));
   $('ptbody').innerHTML = rows.map(p => `<tr title="${p.cmd.replace(/"/g, '&quot;').replace(/</g, '&lt;')}">
     <td>${p.pid}</td><td class="l name">${p.name.replace(/</g, '&lt;')}</td>
-    <td><span class="mini"><i style="width:${Math.min(100, p.cpu)}%;background:${level(p.cpu)}"></i></span>${p.cpu.toFixed(1)}</td>
+    <td><span class="mini"><i style="width:${Math.min(100, p.cpu ?? 0)}%;background:${level(p.cpu ?? 0)}"></i></span>${p.cpu == null ? '–' : p.cpu.toFixed(1)}</td>
     <td>${fmtB(p.rss, 0)}</td><td class="vram">${p.gpu != null ? p.gpu.toFixed(0) + ' MB' : ''}</td><td class="killcol"><button class="kill" data-pid="${p.pid}" title="SIGTERM (shift-click: SIGKILL)">kill</button></td></tr>`).join('');
 }
 $('ptbody').onclick = async e => {
@@ -455,9 +482,13 @@ setInterval(() => { $('clock').textContent = new Date().toLocaleTimeString([], {
 
 // ---------------------------------------------------------------- terminal
 const isLocal = ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
-if (!isLocal) {
+function dropTerm() {
+  if (!$('term-card')) return;
   $('term-card').remove();
   $('proc-card').classList.replace('c7', 'c12');
+}
+if (!isLocal) {
+  dropTerm();
   document.body.classList.add('remote');
 }
 isLocal && (function () {
@@ -474,10 +505,10 @@ isLocal && (function () {
   t.onData(d => send('/term/in', d));
   const resize = () => { fit.fit(); send('/term/resize', JSON.stringify({ cols: t.cols, rows: t.rows })); };
   new ResizeObserver(resize).observe($('term'));
-  const es = new EventSource('/term');
+  const es = new EventSource('/term'), st = $('term-st');
   es.addEventListener('out', e => t.write(dec(e.data)));
-  es.onopen = () => { $('term-st').textContent = 'shared shell · localhost only'; resize(); };
-  es.onerror = () => { $('term-st').textContent = 'reconnecting…'; };
+  es.onopen = () => { st.textContent = 'shared shell · localhost only'; resize(); };
+  es.onerror = () => { st.textContent = 'reconnecting…'; };
 })();
 </script>
 </body>

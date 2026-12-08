@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""Cockpit: local system dashboard. Stdlib + psutil + nvidia-smi.
+"""Cockpit: local system dashboard. Stdlib + psutil (+ nvidia-smi or AMD sysfs for the GPU).
+
+Runs on Linux, macOS and Windows. The built-in terminal needs a Unix pty (Linux/macOS).
 
 Usage: python3 server.py [--host 127.0.0.1] [--port 8787]
 """
 import argparse
 import base64
-import fcntl
 import getpass
 import hashlib
 import hmac
 import ipaddress
+import platform
+import re
 import secrets
 import json
 import os
-import pty
 import select
+import shutil
 import signal
+import socket
 import struct
 import subprocess
-import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,35 +29,66 @@ from pathlib import Path
 
 import psutil
 
+try:  # the terminal needs a Unix pty; without one (Windows) the dashboard runs without it
+    import fcntl
+    import pty
+    import termios
+    HAS_PTY = True
+except ImportError:
+    HAS_PTY = False
+
 ROOT = Path(__file__).parent
 TICK = 1.0          # stats interval (s)
 PROC_EVERY = 2      # process table every N ticks
 HISTORY = 120       # samples kept server-side so a fresh page has graphs
 
 # ---------------------------------------------------------------- GPU reader
+# One GPU is shown: an NVIDIA card through nvidia-smi (Linux and Windows), otherwise an AMD
+# GPU through the Linux amdgpu driver's sysfs files. Anything else: the page hides the GPU.
 GPU_FIELDS = ["name", "util", "mem_util", "mem_used", "mem_total", "temp",
               "power", "power_limit", "clk_gr", "clk_mem", "pstate"]
 gpu_state = {}
 
 
-def gpu_reader():
+def amd_gpu():
+    """The first AMD GPU's sysfs device folder (Linux amdgpu driver), or None."""
+    for card in sorted(Path("/sys/class/drm").glob("card*")):
+        if re.fullmatch(r"card\d+", card.name) and (card / "device/gpu_busy_percent").exists():
+            return card / "device"
+    return None
+
+
+def find_gpu():
+    if shutil.which("nvidia-smi"):
+        return "nvidia"
+    if amd_gpu():
+        return "amd"
+    return None
+
+
+GPU_KIND = find_gpu()   # "nvidia", "amd" or None
+
+
+def nvidia_value(v):
+    try:
+        return float(v)
+    except ValueError:
+        return None if v.startswith("[") else v   # "[N/A]", "[Not Supported]" -> no reading
+
+
+def nvidia_reader():
     q = ("name,utilization.gpu,utilization.memory,memory.used,memory.total,"
          "temperature.gpu,power.draw,power.limit,clocks.gr,clocks.mem,pstate")
     while True:
         try:
-            p = subprocess.Popen(["nvidia-smi", f"--query-gpu={q}",
+            p = subprocess.Popen(["nvidia-smi", "-i", "0", f"--query-gpu={q}",   # first GPU only
                                   "--format=csv,noheader,nounits", "-lms", "1000"],
                                  stdout=subprocess.PIPE, text=True)
             for line in p.stdout:
                 vals = [v.strip() for v in line.split(",")]
                 if len(vals) != len(GPU_FIELDS):
                     continue
-                d = {}
-                for k, v in zip(GPU_FIELDS, vals):
-                    try:
-                        d[k] = float(v)
-                    except ValueError:
-                        d[k] = v
+                d = {k: nvidia_value(v) for k, v in zip(GPU_FIELDS, vals)}
                 gpu_state.clear()
                 gpu_state.update(d)
         except FileNotFoundError:
@@ -62,7 +96,43 @@ def gpu_reader():
         time.sleep(5)
 
 
+def amd_reader(dev):
+    def read(name, scale=1, base=dev):
+        try:
+            return int((base / name).read_text()) / scale
+        except (OSError, ValueError):
+            return None
+
+    hwmon = next(iter(sorted(dev.glob("hwmon/hwmon*"))), None)
+    try:
+        name = (dev / "product_name").read_text().strip() or "AMD Radeon"
+    except OSError:
+        name = "AMD Radeon"      # integrated GPUs have no product_name
+    while True:
+        d = {"name": name, "util": read("gpu_busy_percent"),
+             "mem_used": read("mem_info_vram_used", 2**20),   # MB, like nvidia-smi
+             "mem_total": read("mem_info_vram_total", 2**20)}
+        if hwmon:
+            d["temp"] = read("temp1_input", 1000, hwmon)          # millidegrees
+            d["power"] = read("power1_average", 1e6, hwmon)       # microwatts
+            if d["power"] is None:
+                d["power"] = read("power1_input", 1e6, hwmon)
+            d["power_limit"] = read("power1_cap", 1e6, hwmon)
+        gpu_state.clear()
+        gpu_state.update(d)
+        time.sleep(TICK)
+
+
+def gpu_reader():
+    if GPU_KIND == "nvidia":
+        nvidia_reader()
+    elif GPU_KIND == "amd":
+        amd_reader(amd_gpu())
+
+
 def gpu_procs():
+    if GPU_KIND != "nvidia":
+        return {}
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-compute-apps=pid,used_memory",
@@ -72,6 +142,58 @@ def gpu_procs():
                 (l.split(",") for l in out.strip().splitlines() if "," in l)}
     except Exception:
         return {}
+
+
+# ---------------------------------------------------------------- CPU temperature
+# (sensor chip, label) pairs that mean "the whole CPU", best first. label None = any reading.
+CPU_SENSORS = [
+    ("coretemp", "Package id 0"),   # Intel
+    ("coretemp", "Physical id 0"),  # Intel, older kernels
+    ("k10temp", "Tdie"),            # AMD Ryzen: the real die temperature, when reported
+    ("k10temp", "Tctl"),            # AMD Ryzen: control temperature (can carry an offset)
+    ("zenpower", "Tdie"),           # AMD via the zenpower driver
+    ("zenpower", "Tctl"),
+    ("k8temp", None),               # old AMD
+    ("cpu_thermal", None),          # Raspberry Pi and other ARM boards
+    ("cpu-thermal", None),
+    ("soc_thermal", None),
+]
+
+
+def find_cpu_temp(sensors):
+    """CPU temperature from psutil.sensors_temperatures(), whatever the CPU make, or None."""
+    def ok(s):
+        return s.current and -40 < s.current < 150   # drop unwired probes
+    for chip, label in CPU_SENSORS:
+        for s in sensors.get(chip, []):
+            if ok(s) and (label is None or s.label == label):
+                return s.current
+    for chip, readings in sensors.items():          # last resort: anything labelled as the CPU
+        for s in readings:
+            if ok(s) and re.search(r"\b(cpu|package)\b", f"{chip} {s.label}", re.I):
+                return s.current
+    return None
+
+
+def os_name():
+    system = platform.system()
+    if system == "Darwin":
+        return "macOS " + platform.mac_ver()[0]
+    if system == "Windows":
+        return f"Windows {platform.release()} ({platform.version()})"
+    return f"{system} {platform.release()}"     # Linux: the kernel version, as before
+
+
+# Mounts that are noise in a disk list: snap packages, container layers, RAM disks and
+# macOS's own APFS system volumes (the user's files are on /System/Volumes/Data).
+SKIP_FS = {"squashfs", "overlay", "tmpfs", "devtmpfs"}
+
+
+def skip_mount(part):
+    m = part.mountpoint
+    return (part.fstype in SKIP_FS
+            or m.startswith(("/snap/", "/var/snap/", "/var/lib/docker/"))
+            or (m.startswith("/System/Volumes/") and m != "/System/Volumes/Data"))
 
 
 # ---------------------------------------------------------------- sampler
@@ -102,12 +224,15 @@ class Sampler:
         for p in psutil.process_iter(["pid", "name", "username", "memory_info",
                                       "status", "num_threads", "cmdline"]):
             try:
-                cpu = p.cpu_percent() / ncpu
+                try:
+                    cpu = p.cpu_percent() / ncpu
+                except psutil.AccessDenied:   # e.g. root's processes on macOS: list, no CPU %
+                    cpu = None
                 i = p.info
                 rss = i["memory_info"].rss if i["memory_info"] else 0
                 rows.append({
                     "pid": i["pid"], "name": i["name"] or "?",
-                    "user": i["username"] or "", "cpu": round(cpu, 1),
+                    "user": i["username"] or "", "cpu": None if cpu is None else round(cpu, 1),
                     "rss": rss, "thr": i["num_threads"] or 0,
                     "st": i["status"],
                     "cmd": " ".join(i["cmdline"] or [])[:160],
@@ -115,7 +240,7 @@ class Sampler:
                 })
             except psutil.Error:
                 pass
-        rows.sort(key=lambda r: (r["cpu"], r["rss"]), reverse=True)
+        rows.sort(key=lambda r: (r["cpu"] or 0, r["rss"]), reverse=True)
         self.procs = rows[:60]
         self.proc_total = len(rows)
 
@@ -149,24 +274,29 @@ class Sampler:
         self.prev_disk = d
 
         temps = {}
-        try:
-            for k, v in psutil.sensors_temperatures().items():
+        cpu_temp = None
+        try:  # psutil has temperature sensors on Linux and FreeBSD only
+            sensors = psutil.sensors_temperatures()
+            cpu_temp = find_cpu_temp(sensors)
+            for k, v in sensors.items():
                 for s in v:
                     if s.current and -40 < s.current < 150:  # drop unwired probes
                         temps[f"{k}:{s.label or k}"] = s.current
         except Exception:
             pass
-        cpu_temp = temps.get("coretemp:Package id 0")
 
         vm = psutil.virtual_memory()
         sw = psutil.swap_memory()
-        freq = psutil.cpu_freq()
+        try:
+            freq = psutil.cpu_freq()
+        except Exception:   # not readable on some machines (e.g. some Macs)
+            freq = None
         cores = psutil.cpu_percent(percpu=True)
 
         disks = []
         seen = set()
         for part in psutil.disk_partitions():
-            if part.device in seen and part.fstype == "btrfs":
+            if part.device in seen or skip_mount(part):   # same disk twice (btrfs subvolumes, bind mounts)
                 continue
             seen.add(part.device)
             try:
@@ -191,9 +321,9 @@ class Sampler:
             "t": now,
             "cpu": sum(cores) / len(cores),
             "cores": cores,
-            "freq": freq.current if freq else None,
-            "freq_max": freq.max if freq else None,
-            "load": os.getloadavg(),
+            "freq": freq.current if freq and freq.current else None,
+            "freq_max": freq.max if freq and freq.max else None,
+            "load": psutil.getloadavg(),   # (os.getloadavg doesn't exist on Windows)
             "cpu_temp": cpu_temp,
             "temps": temps,
             "mem": {"used": vm.total - vm.available, "total": vm.total,
@@ -207,11 +337,13 @@ class Sampler:
                     "est": est, "listen": listen},
             "disk": {"r": dr, "w": dw, "parts": disks},
             "gpu": dict(gpu_state),
+            "gpu_kind": GPU_KIND,
+            "term": HAS_PTY,
             "procs": self.procs,
             "proc_total": getattr(self, "proc_total", 0),
             "uptime": now - psutil.boot_time(),
-            "host": os.uname().nodename,
-            "kernel": os.uname().release,
+            "host": HOST,
+            "kernel": OS_NAME,
         }
         with self.cond:
             self.seq += 1
@@ -235,6 +367,8 @@ class Sampler:
             time.sleep(max(0, TICK - (time.time() - t0)))
 
 
+HOST = platform.node()
+OS_NAME = os_name()
 sampler = Sampler()
 
 
@@ -367,7 +501,7 @@ def lan_nets():
         if name == "lo" or name.startswith("tailscale"):
             continue
         for a in addrs:
-            if a.family.name == "AF_INET" and a.netmask:
+            if a.family == socket.AF_INET and a.netmask:
                 n = ipaddress.ip_network(f"{a.address}/{a.netmask}", strict=False)
                 if n.is_private:
                     nets.append((ipaddress.ip_address(a.address), n))
@@ -487,6 +621,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def shell_access(self):
         """None if allowed, else (code, message)."""
+        if not HAS_PTY:
+            return 501, b"the shell needs Linux or macOS; this system has no pty"
         if self.via_local():
             return None
         if not self.via_remote():
@@ -627,8 +763,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/kill":
             d = json.loads(body)
             try:
-                psutil.Process(int(d["pid"])).send_signal(
-                    signal.SIGKILL if d.get("force") else signal.SIGTERM)
+                p = psutil.Process(int(d["pid"]))
+                p.kill() if d.get("force") else p.terminate()   # SIGKILL / SIGTERM; on Windows both end it
             except psutil.Error as e:
                 return self.send_body(400, str(e).encode(), "text/plain")
         else:
@@ -653,7 +789,8 @@ def main():
     threading.Thread(target=sampler.run, daemon=True).start()
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True
-    print(f"cockpit on http://{a.host}:{a.port}")
+    print(f"cockpit on http://{a.host}:{a.port}  (GPU: {GPU_KIND or 'none found'};"
+          f" shell: {'on' if HAS_PTY else 'off, no pty on this system'})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
